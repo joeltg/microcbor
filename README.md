@@ -9,7 +9,8 @@ microcbor is a minimal JavaScript [CBOR](https://cbor.io/) implementation featur
 - small footprint
 - fast performance
 - `Iterable` and `AsyncIterable` streaming APIs with "chunk recycling" encoding option
-- [Web Streams API](https://developer.mozilla.org/en-US/docs/Web/API/Streams_API)-compatible [TransformStream](https://developer.mozilla.org/en-US/docs/Web/API/TransformStream) classes
+- [Web Streams API](https://developer.mozilla.org/en-US/docs/Web/API/Streams_API)-compatible [TransformStream](https://developer.mozilla.org/en-US/docs/Web/API/TransformStream) classes with proper backpressure
+- key mapping and value validation with `onKey()`, `onValue()` callbacks.
 
 microcbor follows the [deterministic CBOR encoding requirements](https://www.rfc-editor.org/rfc/rfc8949.html#core-det) - all floating-point numbers are serialized in the smallest possible size without losing precision, and object entries are always sorted by key in byte-wise utf-8 lexicographic order. `NaN` is always serialized as `0xf97e00`. **microcbor doesn't support tags, bigints, typed arrays, non-string keys, or indefinite-length collections.**
 
@@ -29,8 +30,10 @@ This library is TypeScript-native, ESM-only, and has just **one dependency** [jo
     - [`encodeAsyncIterable`](#encodeasynciterable)
     - [`CBOREncoderStream`](#cborencoderstream)
   - [Decoding](#decoding)
+    - [`DecodeOptions`](#decodeoptions)
     - [`decode`](#decode)
     - [`decodeIterable`](#decodeiterable)
+    - [`AsyncDecodeOptions`](#asyncdecodeoptions)
     - [`decodeAsyncIterable`](#decodeasynciterable)
     - [`CBORDecoderStream`](#cbordecoderstream)
 - [Value mapping](#value-mapping)
@@ -41,8 +44,12 @@ This library is TypeScript-native, ESM-only, and has just **one dependency** [jo
 
 ## Install
 
-```
+```bash
 npm i microcbor
+```
+or
+```bash
+bun add microcbor
 ```
 
 ## Usage
@@ -89,7 +96,7 @@ interface CBORMap {
 #### `EncodeOptions`
 
 ```ts
-export interface EncodeOptions {
+export interface EncodeOptions<T = CBORValue> {
   /**
    * Allow `undefined`
    * @default true
@@ -107,16 +114,33 @@ export interface EncodeOptions {
   chunkRecycling?: boolean
 
   /**
-   * Maximum chunk size.
+   * Maximum chunk size
    * @default 4096
    */
   chunkSize?: number
 
   /**
-   * Minimum bitsize for floating-point numbers: 16, 32, or 64.
+   * Minimum bitsize for floating-point numbers: 16, 32, or 64
    * @default 16
    */
   minFloatSize?: (typeof FloatSize)[keyof typeof FloatSize]
+
+  /**
+   * Function to remap/validate object keys while encoding
+   * @param key Original object key
+   * @throws Error if key is invalid
+   * @returns An optional replacement key string
+   */
+  onKey?: (key: string) => string|void
+
+  /**
+   * Function to validate/transform/replace values while encoding
+   * @param value Value to validate/transform/replace
+   * @param keyPath Array of keys describing the access path to this value
+   * @throws Error if value is invalid
+   * @returns An optional replacement value to use
+   */
+  onValue?: (value: T, keyPath: (string|number)[]) => CBORValue|void
 }
 ```
 
@@ -127,7 +151,7 @@ export interface EncodeOptions {
  * Calculate the byte length that a value will encode into
  * without actually allocating anything.
  */
-declare function encodingLength(
+export function encodingLength(
   value: CBORValue,
   options?: EncodeOptions,
 ): number
@@ -138,31 +162,46 @@ declare function encodingLength(
 ```ts
 /**
  * Encode a single CBOR value.
+ * @param value Value to encode
+ * @param options Encode options
  * options.chunkRecycling has no effect here.
  */
-export function encode(value: CBORValue, options?: EncodeOptions): Uint8Array
+export function encode<T extends CBORValue>(
+  value: T,
+  options?: EncodeOptions
+): Uint8Array
+export function encode<T>(
+  value: T,
+  options: WithRequired<EncodeOptions<Flatten<NoInfer<T>>>, "onValue">
+): Uint8Array
 ```
 
 #### `encodeIterable`
 
 ```ts
 /** Encode an iterable of CBOR values into an iterable of Uint8Array chunks */
-export function* encodeIterable(
-  source: Iterable<CBORValue>,
-  options?: EncodeOptions,
+export function* encodeIterable<T extends CBORValue>(
+  source: Iterable<T>,
+  options?: EncodeOptions
 ): IterableIterator<Uint8Array>
-
+export function* encodeIterable<T>(
+  source: Iterable<T>,
+  options: WithRequired<EncodeOptions<Flatten<NoInfer<T>>>, "onValue">
+): IterableIterator<Uint8Array>
 ```
 
 #### `encodeAsyncIterable`
 
 ```ts
 /** Encode an async iterable of CBOR values into an async iterable of Uint8Array chunks */
-export async function* encodeAsyncIterable(
-  source: AsyncIterable<CBORValue>,
-  options?: EncodeOptions,
+export async function* encodeAsyncIterable<T extends CBORValue>(
+  source: AsyncIterable<T>,
+  options?: EncodeOptions
 ): AsyncIterableIterator<Uint8Array>
-
+export async function* encodeAsyncIterable<T>(
+  source: AsyncIterable<T>,
+  options: WithRequired<EncodeOptions<Flatten<NoInfer<T>>>, "onValue">
+): AsyncIterableIterator<Uint8Array>
 ```
 
 #### `CBOREncoderStream`
@@ -172,8 +211,14 @@ export async function* encodeAsyncIterable(
  * Encode a Web Streams API ReadableStream.
  * options.chunkRecycling has no effect here.
  */
-export class CBOREncoderStream extends TransformStream<CBORValue, Uint8Array> {
-  public constructor(options?: EncodeOptions)
+export class CBOREncoderStream<T = CBORValue> {
+  readable: ReadableStream<Uint8Array>
+  writable: WritableStream<T>
+
+  public constructor(...[options]: T extends CBORValue
+    ? []|[EncodeOptions]
+    : [WithRequired<EncodeOptions<Flatten<NoInfer<T>>>, "onValue">]
+  )
 }
 ```
 
@@ -182,7 +227,7 @@ export class CBOREncoderStream extends TransformStream<CBORValue, Uint8Array> {
 #### `DecodeOptions`
 
 ```ts
-export interface DecodeOptions {
+export interface DecodeOptions<T = CBORValue> {
   /**
    * Allow `undefined`
    * @default true
@@ -194,47 +239,127 @@ export interface DecodeOptions {
    * @default 16
    */
   minFloatSize?: (typeof FloatSize)[keyof typeof FloatSize]
+
+  /**
+   * Function to remap/validate object keys while decoding
+   * @param decodeKey Function to decode original object key
+   * @param length Key length to validate pre-decoding
+   * @throws Error if length/key is invalid
+   * @returns An optional replacement key string
+   */
+  onKey?: (decodeKey: () => string, length: number) => string|void
+
+  /**
+   * Function to validate/transform/replace values while decoding
+   * @param decodeValue Function to decode value
+   * @param length Value length/size to validate pre-decoding
+   * @param type Value type (e.g. 'number', 'string', 'Uint8Array'...)
+   * @param keyPath Array of keys describing the access path to this value
+   * @throws Error if length/value is invalid
+   * @returns An optional replacement value to use
+   */
+  onValue?: (
+    decodeValue: () => CBORValue,
+    length: number,
+    type: string,
+    keyPath: (string|number)[]
+  ) => T|void
 }
 ```
 
 #### `decode`
 
 ```ts
-/** Decode a single CBOR value. */
-export function decode<T extends CBORValue = CBORValue>(
-  data: Uint8Array,
-  options?: DecodeOptions,
+/*
+ * Decode a single CBOR value
+ * @param data Data to decode
+ * @param options Decode options
+ */
+export function decode<T = CBORValue>(...[data, options]: T extends CBORValue
+  ? ([Uint8Array]|[Uint8Array, DecodeOptions])
+  : [Uint8Array, WithRequired<DecodeOptions<Flatten<NoInfer<T>>>, "onValue">]
 ): T
 ```
 
 #### `decodeIterable`
 
 ```ts
-/** Decode an iterable of Uint8Array chunks into an iterable of CBOR values */
-export function* decodeIterable<T extends CBORValue = CBORValue>(
-  source: Iterable<Uint8Array>,
-  options?: DecodeOptions,
+/**
+ * Decode an iterable of Uint8Array chunks into an iterable of CBOR values
+ * @param source Iterable of Uint8Array chunks
+ * @param options Decode options
+ */
+export function* decodeIterable<T = CBORValue>(...[source, options]: T extends CBORValue
+  ? ([Iterable<Uint8Array>]|[Iterable<Uint8Array>, DecodeOptions])
+  : [Iterable<Uint8Array>, WithRequired<DecodeOptions<Flatten<NoInfer<T>>>, "onValue">]
 ): IterableIterator<T>
+```
+
+#### `AsyncDecodeOptions`
+
+```ts
+export interface AsyncDecodeOptions<T = CBORValue> extends Omit<DecodeOptions, "onKey"|"onValue"> {
+  /**
+   * Function to remap/validate object keys while decoding
+   * (async version that works with AsyncIterable and streams)
+   * @param decodeKey Function to decode original object key (async)
+   * @param length Key length to validate pre-decoding
+   * @throws Error if length/key is invalid
+   * @returns An optional replacement key string
+   */
+  onKey?: (
+    decodeKey: () => Awaitable<string>,
+    length: number
+  ) => Awaitable<string|void>
+
+  /**
+   * Function to validate/transform/replace values while decoding
+   * (async version that works with AsyncIterable and streams)
+   * @param decodeValue Function to decode value (async)
+   * @param length Value length/size to validate pre-decoding
+   * @param type Value type (e.g. 'number', 'string', 'Uint8Array'...)
+   * @param keyPath Array of keys describing the access path to this value
+   * @throws Error if length/value is invalid
+   * @returns An optional replacement value to use
+   */
+  onValue?: (
+    decodeValue: () => Awaitable<CBORValue>,
+    length: number,
+    type: string,
+    keyPath: (string|number)[]
+  ) => Awaitable<T|void>
+
+  /** Callback function when the decoder requires more data */
+  onPull?: () => void
+}
 ```
 
 #### `decodeAsyncIterable`
 
 ```ts
-/** Decode an async iterable of Uint8Array chunks into an async iterable of CBOR values */
-export async function* decodeAsyncIterable<T extends CBORValue = CBORValue>(
-  source: AsyncIterable<Uint8Array>,
-  options?: DecodeOptions,
-): AsyncIterable<CBORValue>
+/**
+ * Decode an async iterable of Uint8Array chunks into an async iterable of CBOR values
+ * @param source Async iterable of Uint8Array chunks
+ * @param options Decode options
+ */
+export async function* decodeAsyncIterable<T = CBORValue>(...[source, options]: T extends CBORValue
+  ? ([AsyncIterable<Uint8Array>]|[AsyncIterable<Uint8Array>, AsyncDecodeOptions])
+  : [AsyncIterable<Uint8Array>, WithRequired<AsyncDecodeOptions<Flatten<NoInfer<T>>>, "onValue">]
+): AsyncIterableIterator<T>
 ```
 
 #### `CBORDecoderStream`
 
 ```ts
-/** Decode a Web Streams API ReadableStream. */
-export class CBORDecoderStream<
-  T extends CBORValue = CBORValue,
-> extends TransformStream<Uint8Array, T> {
-  public constructor()
+/** Decode a Web Streams API ReadableStream */
+export class CBORDecoderStream<T = CBORValue> {
+  readable: ReadableStream<T>
+  writable: WritableStream<Uint8Array>
+
+  constructor(...[options]: T extends CBORValue
+    ? []|[AsyncDecodeOptions]
+    : [WithRequired<AsyncDecodeOptions<Flatten<NoInfer<T>>>, "onValue">]
+  )
 }
 ```
 
@@ -264,6 +389,130 @@ declare class UnsafeIntegerError extends RangeError {
 | `7` (booleans)               | `boolean`       |                                                          |
 | `7` (null)                   | `null`          |                                                          |
 | `7` (undefined)              | `undefined`     |                                                          |
+
+## Key mapping
+
+`onKey()` provides a way to remap object keys during encoding/decoding, allowing to reduce payload size or add a layer of obfuscation. It can also be used to check for abnormal key lengths, aborting the operation early and saving resources.
+
+Example:
+
+```ts
+import { encode, decode } from "microcbor"
+
+const keys = ["firstName", "lastName", "emailAddress", ...]
+
+const encoded = encode(
+  { firstName: "John", lastName: "Doe", emailAddress: "john@example.com" },
+  { onKey: (key) => keys.indexOf(key) + "" }
+)
+
+const decoded = decode(encoded, {
+  onKey: (decodeKey, length) => {
+    if (length > 30) throw new Error("Key length is too long")
+    return keys[+decodeKey()]
+  }
+})
+```
+
+## Value validation and transformation
+
+`onValue()` enables the validation of values and their lengths during decoding, allowing to catch invalid data early in the process. Here is a very basic example on how it could be done using Zod:
+
+```ts
+import { encode, decode, type CBORMap } from "microcbor"
+import { z, type ZodObject, type ZodOptional, type ZodString } from "zod"
+
+const UserSchema = z.object({
+  id: z.number().int().positive(),
+  email: z.email().min(5).max(19),
+  profile: z.object({
+    age: z.number().int().min(0).max(150).optional(),
+    createdAt: z.number().positive()
+  })
+})
+
+type User = z.infer<typeof UserSchema>
+
+const user: User = {
+  id: 1234,
+  email: "dummy@example.com",
+  profile: {
+    age: 30,
+    createdAt: Date.now()
+  }
+}
+
+const encoded = encode(user)
+console.log(encoded)
+
+const decoded = decode(encoded, {
+  onValue: (decodeValue, length, type, keyPath) => {
+    let zodVal: unknown = UserSchema
+    for (const key of keyPath) {
+      zodVal = (zodVal as ZodObject)?.shape?.[key]
+      while ((zodVal as ZodOptional)?.unwrap)
+        zodVal = (zodVal as ZodOptional).unwrap()
+      if (!zodVal) throw new Error("Unknown property")
+    }
+
+    switch(type) {
+      case "string": {
+        const zodStr = zodVal as ZodString
+        if (zodStr.type !== type) throw new Error("Incorrect value type")
+        const { minimum, maximum } = zodStr._zod.bag
+        if (minimum !== undefined && length < minimum) throw new Error("String too short")
+        if (maximum !== undefined && length > maximum) throw new Error("String too long")
+        zodStr.parse(decodeValue() as string)
+        break
+      }
+      case "object": {
+        const zodObj = zodVal as ZodObject
+        const keys = Object.entries(zodObj.shape)
+          .filter(([_, val]) => !val.isOptional())
+          .map(([key]) => key)
+        if (length < keys.length) throw new Error("Missing properties")
+        const object = decodeValue() as CBORMap
+        for (const key of keys)
+          if (!(key in object)) throw new Error("Missing properties")
+        break
+      }
+      default:
+        (zodVal as ZodObject).parse(decodeValue())
+    }
+  }
+})
+console.log(decoded)
+```
+
+`onValue()` can also be used to transform values on the fly. Here is an example for converting between Dates and timestamps:
+
+```ts
+import { encode, decode } from "microcbor"
+
+const user = {
+  id: 1234,
+  email: "dummy@example.com",
+  profile: {
+    age: 30,
+    createdAt: new Date()
+  }
+}
+
+const encoded = encode(user, {
+  onValue: (value, _keyPath) => {
+    if (value instanceof Date) return +value
+  }
+})
+console.log(encoded)
+
+const decoded = decode<typeof user>(encoded, {
+  onValue: (decodeValue, _length, type, keyPath) => {
+    if (type === "number" && keyPath.join(".") === "profile.createdAt")
+      return new Date(+decodeValue())
+  }
+})
+console.log(decoded)
+```
 
 ## Testing
 
