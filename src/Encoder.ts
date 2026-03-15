@@ -1,10 +1,10 @@
 import { Precision, getFloat16Precision, getFloat32Precision, setFloat16 } from "fp16"
 
 import type { CBORValue } from "./types.js"
-import { EncodeOptions, FloatSize } from "./options.js"
-import { assert } from "./utils.js"
+import { FloatSize, type EncodeOptions } from "./options.js"
+import { assert, type WithRequired, type Flatten, type NoInfer } from "./utils.js"
 
-export class Encoder {
+export class Encoder<T = CBORValue> {
 	public static defaultChunkSize = 4096
 
 	#closed: boolean
@@ -13,28 +13,47 @@ export class Encoder {
 	public readonly chunkSize: number
 	public readonly minFloatSize: (typeof FloatSize)[keyof typeof FloatSize]
 
+	private readonly onKey?: (key: string) => string|void
+	private readonly onValue?: (value: CBORValue, keyPath: (string|number)[]) => CBORValue|void
 	private readonly encoder = new TextEncoder()
 	private readonly buffer: ArrayBuffer
 	private readonly view: DataView
 	private readonly array: Uint8Array
 	private offset: number
+	#env: {
+		keyPath: (string|number)[]
+	}
 
-	constructor(options: EncodeOptions = {}) {
+	constructor(...[options = {}]: T extends CBORValue
+		? []|[EncodeOptions]
+		: [WithRequired<EncodeOptions<Flatten<NoInfer<T>>>, "onValue">]
+	) {
 		this.allowUndefined = options.allowUndefined ?? true
 		this.minFloatSize = options.minFloatSize ?? 16
 		this.chunkRecycling = options.chunkRecycling ?? false
 		this.chunkSize = options.chunkSize ?? Encoder.defaultChunkSize
 		assert(this.chunkSize >= 8, "expected chunkSize >= 8")
+		this.onKey = options.onKey
+		this.onValue = (options as EncodeOptions).onValue
 
 		this.buffer = new ArrayBuffer(this.chunkSize)
 		this.view = new DataView(this.buffer)
 		this.array = new Uint8Array(this.buffer, 0, this.chunkSize)
 		this.offset = 0
 		this.#closed = false
+		this.#env = { keyPath: [] }
 	}
 
 	public get closed() {
 		return this.#closed
+	}
+
+	private pushKey(key: string|number) {
+		this.#env.keyPath.push(key)
+	}
+
+	private popKey() {
+		this.#env.keyPath.pop()
 	}
 
 	#flush(): Uint8Array {
@@ -189,9 +208,14 @@ export class Encoder {
 		}
 	}
 
-	public *encodeValue(value: CBORValue): Iterable<Uint8Array> {
+	public *encodeValue(value: T|CBORValue): Iterable<Uint8Array> {
 		if (this.#closed) {
 			return
+		}
+
+		if (this.onValue) {
+			const val = this.onValue(value as CBORValue, this.#env.keyPath)
+			if (val !== undefined) value = val
 		}
 
 		if (value === false) {
@@ -214,19 +238,26 @@ export class Encoder {
 			yield* this.encodeBytes(value)
 		} else if (Array.isArray(value)) {
 			yield* this.encodeTypeAndArgument(4, value.length)
-			for (const element of value) {
-				yield* this.encodeValue(element)
+			for (let i = 0; i < value.length; i++) {
+				this.pushKey(i)
+				yield* this.encodeValue(value[i])
+				this.popKey()
 			}
 		} else {
 			const entries = Object.entries(value)
-				.map<[Uint8Array, CBORValue]>(([key, value]) => [this.encoder.encode(key), value])
+				.map<[Uint8Array, CBORValue, string]>(([ogKey, value]) => {
+					let key = this.onKey?.(ogKey)
+					return [this.encoder.encode(key === undefined ? ogKey : key + ""), value, ogKey]
+				})
 				.sort(Encoder.compareEntries)
 
 			yield* this.encodeTypeAndArgument(5, entries.length)
-			for (const [key, value] of entries) {
+			for (const [key, value, ogKey] of entries) {
 				yield* this.encodeTypeAndArgument(3, key.byteLength)
 				yield* this.writeBytes(key)
+				this.pushKey(ogKey)
 				yield* this.encodeValue(value)
+				this.popKey()
 			}
 		}
 	}
@@ -249,7 +280,10 @@ export class Encoder {
 	// with a longer length, since strings are encoded with a length
 	// prefix (either in the additionalInformation bits, if < 24, or
 	// in the next serveral bytes, but in all cases the order holds).
-	private static compareEntries([a]: [key: Uint8Array, value: CBORValue], [b]: [key: Uint8Array, value: CBORValue]) {
+	private static compareEntries(
+		[a]: [key: Uint8Array, value: CBORValue, ogKey: string],
+		[b]: [key: Uint8Array, value: CBORValue, ogKey: string]
+	) {
 		if (a.byteLength < b.byteLength) return -1
 		if (b.byteLength < a.byteLength) return 1
 
@@ -278,8 +312,12 @@ export class Encoder {
 
 /**
  * Encode a single CBOR value.
+ * @param value Value to encode
+ * @param options Encode options
  * options.chunkRecycling has no effect here.
  */
+export function encode<T extends CBORValue>(value: T, options?: EncodeOptions): Uint8Array
+export function encode<T>(value: T, options: WithRequired<EncodeOptions<Flatten<NoInfer<T>>>, "onValue">): Uint8Array
 export function encode(value: CBORValue, options: EncodeOptions = {}): Uint8Array {
 	const encoder = new Encoder({ ...options, chunkRecycling: false })
 
