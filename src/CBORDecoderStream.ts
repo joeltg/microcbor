@@ -16,7 +16,6 @@ export class CBORDecoderStream<T = CBORValue> {
 		const { writable, readable: readable_ } = new TransformStream<Uint8Array>(
 			{
 				transform(chunk, controller) {
-					console.log('transform', chunk.length, controller.desiredSize)
 					return new Promise<void>((resolve) => {
 						transformResolve = () => {
 							transformResolve = null
