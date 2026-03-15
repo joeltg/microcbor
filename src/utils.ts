@@ -100,7 +100,7 @@ export function createTransformWithBackpressure<I, O>(
 	let closed = false
 
 	const enqueue = async (out: O) => {
-		if (closed) throw new Error('Stream closed: cannot enqueue')
+		if (closed) throw new Error('cannot enqueue - stream closed')
 		readableController.enqueue(out)
 		await new Promise<void>(res => {
 			pullResolve = () => {

@@ -36,7 +36,8 @@ export interface AsyncDecodeOptions<T = CBORValue> extends Omit<DecodeOptions, "
 		keyPath: (string|number)[]
 	) => Awaitable<T|void>
 
-	onFree?: (chunk: Uint8Array) => void
+	/** Callback function when the decoder requires more data */
+	onPull?: () => void
 }
 
 export class Decoder<T = CBORValue> implements AsyncIterableIterator<T> {
@@ -50,7 +51,7 @@ export class Decoder<T = CBORValue> implements AsyncIterableIterator<T> {
 	private readonly constantBuffer = new ArrayBuffer(8)
 	private readonly constantView = new DataView(this.constantBuffer)
 	private readonly iter: AsyncIterator<Uint8Array, void, undefined>
-	private readonly onFree?: (chunk: Uint8Array) => void
+	private readonly onPull?: () => void
 	private readonly onKey?: (
 		decodeKey: () => Awaitable<string>,
 		length: number
@@ -70,7 +71,7 @@ export class Decoder<T = CBORValue> implements AsyncIterableIterator<T> {
 		? ([AsyncIterable<Uint8Array>]|[AsyncIterable<Uint8Array>, AsyncDecodeOptions])
 		: [AsyncIterable<Uint8Array>, WithRequired<AsyncDecodeOptions<Flatten<NoInfer<T>>>, "onValue">]
 	) {
-		this.onFree = options.onFree
+		this.onPull = options.onPull
 		this.allowUndefined = options.allowUndefined ?? true
 		this.minFloatSize = options.minFloatSize ?? 16
 		this.iter = source[Symbol.asyncIterator]()
@@ -82,6 +83,7 @@ export class Decoder<T = CBORValue> implements AsyncIterableIterator<T> {
 
 	private async allocate(size: number) {
 		while (this.byteLength < size) {
+			this.onPull?.()
 			const { done, value } = await this.iter.next()
 			if (done) {
 				throw new Error("stream ended prematurely")
@@ -117,12 +119,6 @@ export class Decoder<T = CBORValue> implements AsyncIterableIterator<T> {
 				byteLength += capacity // equivalent to break
 				this.offset += capacity
 				this.byteLength -= capacity
-			}
-		}
-
-		if (this.onFree !== undefined) {
-			for (let i = 0; i < deleteCount; i++) {
-				this.onFree(this.chunks[i])
 			}
 		}
 
@@ -198,6 +194,7 @@ export class Decoder<T = CBORValue> implements AsyncIterableIterator<T> {
 
 	public async next(): Promise<{ done: true; value: undefined } | { done: false; value: T }> {
 		while (this.byteLength === 0) {
+			this.onPull?.()
 			const { done, value } = await this.iter.next()
 			if (done) {
 				return { done: true, value: undefined }
